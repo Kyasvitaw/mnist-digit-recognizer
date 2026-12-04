@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Digit Recognizer</title>
+<style>
+  body { font-family: system-ui, sans-serif; max-width: 640px; margin: 2rem auto; padding: 0 1rem; }
+  #pad { border: 2px solid #333; border-radius: 8px; touch-action: none; cursor: crosshair; }
+  .row { display: flex; gap: 2rem; align-items: flex-start; flex-wrap: wrap; }
+  #guess { font-size: 4rem; font-weight: 600; line-height: 1; }
+  #bars { width: 260px; }
+  .bar { display: flex; align-items: center; gap: .5rem; font-variant-numeric: tabular-nums; }
+  .track { flex: 1; height: 10px; background: #eee; border-radius: 5px; overflow: hidden; }
+  .fill { height: 100%; background: #333; }
+  #status { color: #666; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>Digit recognizer</h1>
+<p id="status">loading model…</p>
+
+<div class="row">
+  <div>
+    <canvas id="pad" width="280" height="280"></canvas>
+    <p><button id="clear">Clear</button></p>
+  </div>
+  <div>
+    <div id="guess">–</div>
+    <div id="bars"></div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort.min.js"></script>
+<script>
+const canvas = document.getElementById("pad");
+const ctx = canvas.getContext("2d", { willReadFrequently: true });
+
+ctx.lineWidth = 20;
+ctx.lineCap = "round";
+ctx.lineJoin = "round";
+ctx.strokeStyle = "#000";
+
+function reset() {
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  document.getElementById("guess").textContent = "–";
+  drawBars(new Array(10).fill(0));
+}
+
+let drawing = false;
+function pos(e) {
+  const r = canvas.getBoundingClientRect();
+  const p = e.touches ? e.touches[0] : e;
+  return [p.clientX - r.left, p.clientY - r.top];
+}
+function start(e) { e.preventDefault(); drawing = true; const [x,y] = pos(e); ctx.beginPath(); ctx.moveTo(x,y); }
+function move(e)  { if (!drawing) return; e.preventDefault(); const [x,y] = pos(e); ctx.lineTo(x,y); ctx.stroke(); }
+function end()    { if (!drawing) return; drawing = false; predict(); }
+
+canvas.addEventListener("mousedown", start);
+canvas.addEventListener("mousemove", move);
+window.addEventListener("mouseup", end);
+canvas.addEventListener("touchstart", start);
+canvas.addEventListener("touchmove", move);
+window.addEventListener("touchend", end);
+document.getElementById("clear").addEventListener("click", reset);
+
+function drawBars(probs) {
+  document.getElementById("bars").innerHTML = probs.map((p, d) =>
+    `<div class="bar"><span>${d}</span><div class="track"><div class="fill" style="width:${(p*100).toFixed(1)}%"></div></div><small>${p.toFixed(2)}</small></div>`
+  ).join("");
+}
+
+function preprocess(imageData) {
+  const W = imageData.width, H = imageData.height, d = imageData.data;
+
+  // greyscale, invert, threshold
+  const g = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) {
+    const v = 255 - (d[i*4] * 0.299 + d[i*4+1] * 0.587 + d[i*4+2] * 0.114);
+    g[i] = v < 50 ? 0 : v;
+  }
+
+  // bounding box
+  let y0 = H, y1 = -1, x0 = W, x1 = -1;
+  for (let y = 0; y < H; y++) {
+    for (let x = 0; x < W; x++) {
+      if (g[y*W + x] > 0) {
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+      }
+    }
+  }
+  if (y1 < 0) return null;                       // blank canvas
+
+  const ch = y1 - y0 + 1, cw = x1 - x0 + 1;
+  const scale = 20 / Math.max(ch, cw);
+  const nh = Math.max(1, Math.round(ch * scale));
+  const nw = Math.max(1, Math.round(cw * scale));
+
+  // crop into an offscreen canvas, let the browser do the resampling
+  const tmp = document.createElement("canvas");
+  tmp.width = cw; tmp.height = ch;
+  const tctx = tmp.getContext("2d");
+  const crop = tctx.createImageData(cw, ch);
+  for (let y = 0; y < ch; y++) {
+    for (let x = 0; x < cw; x++) {
+      const v = g[(y + y0)*W + (x + x0)];
+      const j = (y*cw + x) * 4;
+      crop.data[j] = v; crop.data[j+1] = v; crop.data[j+2] = v; crop.data[j+3] = 255;
+    }
+  }
+  tctx.putImageData(crop, 0, 0);
+
+  const dst = document.createElement("canvas");
+  dst.width = nw; dst.height = nh;
+  const dctx = dst.getContext("2d", { willReadFrequently: true });
+  dctx.imageSmoothingEnabled = true;
+  dctx.imageSmoothingQuality = "high";
+  dctx.drawImage(tmp, 0, 0, nw, nh);
+  const small = dctx.getImageData(0, 0, nw, nh).data;
+
+  // paste roughly centred into 28x28
+  const out = new Float32Array(784);
+  const py = Math.floor((28 - nh) / 2), px = Math.floor((28 - nw) / 2);
+  for (let y = 0; y < nh; y++) {
+    for (let x = 0; x < nw; x++) {
+      out[(y + py)*28 + (x + px)] = small[(y*nw + x) * 4];
+    }
+  }
+
+  // centre of mass, then shift
+  let tot = 0, cy = 0, cx = 0;
+  for (let y = 0; y < 28; y++) {
+    for (let x = 0; x < 28; x++) {
+      const v = out[y*28 + x];
+      tot += v; cy += y * v; cx += x * v;
+    }
+  }
+  if (tot === 0) return null;
+  cy /= tot; cx /= tot;
+  const dy = Math.round(13.5 - cy), dx = Math.round(13.5 - cx);
+
+  const shifted = new Float32Array(784);
+  for (let y = 0; y < 28; y++) {
+    for (let x = 0; x < 28; x++) {
+      const ny = ((y + dy) % 28 + 28) % 28;
+      const nx = ((x + dx) % 28 + 28) % 28;
+      shifted[ny*28 + nx] = out[y*28 + x] / 255;
+    }
+  }
+  return shifted;
+}
+
+let session = null;
+ort.InferenceSession.create("mnist_cnn.onnx").then(s => {
+  session = s;
+  document.getElementById("status").textContent = "Draw a digit. Runs entirely in your browser.";
+}).catch(e => {
+  document.getElementById("status").textContent = "failed to load model: " + e;
+});
+
+async function predict() {
+  if (!session) return;
+  const data = preprocess(ctx.getImageData(0, 0, canvas.width, canvas.height));
+  if (!data) return;
+
+  const out = await session.run({ input: new ort.Tensor("float32", data, [1,1,28,28]) });
+  const logits = Array.from(out.logits.data);
+
+  const m = Math.max(...logits);
+  const exps = logits.map(v => Math.exp(v - m));
+  const sum = exps.reduce((a, b) => a + b, 0);
+  const probs = exps.map(v => v / sum);
+
+  document.getElementById("guess").textContent = probs.indexOf(Math.max(...probs));
+  drawBars(probs);
+}
+
+reset();
+</script>
+</body>
+</html>
